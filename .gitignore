@@ -1,0 +1,39 @@
+# Build and generated artifacts
+build/
+dev/psp/build/
+dev/psp/games/
+dev/psp/tools/
+*.o
+*.a
+*.so
+*.exe
+*.alpha01
+
+# Python and PyInstaller
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+installer/dist/
+installer/build/
+installer/*.spec
+
+# Proprietary game data and user files
+*.iso
+*.ISO
+*.cso
+*.CSO
+*.prx
+*.PRX
+EBOOT.BIN
+disc/
+ms0/
+savedata/
+
+# Logs, temporary files, and local config
+*.log
+*.ppm
+*.pspr
+.DS_Store
+.vscode/
+.idea/

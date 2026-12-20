@@ -1,0 +1,36 @@
+{
+  "game": "Resistance: Retribution",
+  "developer_credit": "Tsukune Recomp Project",
+  "github": "https://github.com/Strashii",
+  "profiles": [
+    {
+      "key": "resistance_uces01184",
+      "label": "Europe — UCES01184 / 1.00 (validated)",
+      "disc_id": "UCES01184",
+      "disc_version": "1.00",
+      "enabled": true,
+      "validated": true,
+      "aot_guest_path": "disc0:/PSP_GAME/USRDIR/RS.PRX",
+      "guest_executable": "PSP_GAME/USRDIR/RS.PRX",
+      "guest_sha256": "ebfc8b25a8bc87b0c0ca1d8e5bb26339dc6b67447bb515e6fff712cd42fae28b",
+      "modules": {
+        "PSP_GAME/USRDIR/RS_PVP/RSPVP.PRX": "df75d2eab0072d6fb2eae424c17c71ff5e2c446a325686f258bbdf5124f8cc0e"
+      },
+      "save_relative": "resistance-recomp/ms0"
+    },
+    {
+      "key": "resistance_ucus98668",
+      "label": "North America — UCUS98668 (unverified, disabled)",
+      "disc_id": "UCUS98668",
+      "disc_version": "",
+      "enabled": false,
+      "validated": false,
+      "reason": "No USA ISO has been compiled and play-tested. Its executable revision and module hashes are not yet established.",
+      "aot_guest_path": "disc0:/PSP_GAME/USRDIR/RS.PRX",
+      "guest_executable": "PSP_GAME/USRDIR/RS.PRX",
+      "guest_sha256": "",
+      "modules": {},
+      "save_relative": "resistance-recomp/UCUS98668/ms0"
+    }
+  ]
+}

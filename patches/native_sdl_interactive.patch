@@ -1,0 +1,698 @@
+--- a/profile/host/main.cpp
++++ b/profile/host/main.cpp
+@@ -28,6 +28,9 @@
+ #else
+ #include <EGL/egl.h>
+ #include <EGL/eglext.h>
++#ifdef PSPWEB_SDL
++#include <SDL2/SDL.h>
++#endif
+ #include <atomic>
+ #include <chrono>
+ #include <thread>
+@@ -181,6 +184,7 @@
+ 
+ namespace {
+ double g_last_frame_ms = 0.0;
++double g_budget_ms = 12.0; // per-step guest time limit (?budget=N in the page URL)
+ 
+ // ?profile in the page URL sets PSPWEB_FRAME_PROFILE: a breakdown of each
+ // game frame is shown in the status bar every 60 frames.
+@@ -227,7 +231,7 @@
+     int frames = 0;
+     while (now - g_last_frame_ms >= 16.683 && frames < 2) {
+         g_last_frame_ms += 16.683;
+-        step(12.0);
++        step(g_budget_ms);
+         ++frames;
+     }
+     g_web_profile.steps += frames;
+@@ -245,7 +249,7 @@
+         if (worker.threaded()) cost = std::max(cost, ge_busy - ge_busy_last);
+         ge_busy_last = ge_busy;
+         ge_wait_last = ge_wait;
+-        EM_ASM({ if (Module.pspFrame) Module.pspFrame($0, $1); }, cost, frames);
++        EM_ASM({ if (Module.pspFrame) Module.pspFrame($0, $1, $2, $3); }, cost, frames, emscripten_get_now() - now, worker.busy_ms());
+     } else {
+         EM_ASM({ if (Module.pspPresent) Module.pspPresent(HEAPU8.subarray($0, $0 + $1 * $2 * 4), $1, $2); },
+                s.rgba.data(), kWidth, kHeight);
+@@ -323,6 +327,8 @@
+             return 0;
+         }
+     }) != 0;
++    g_budget_ms = EM_ASM_DOUBLE({ var m = /[?&]budget=([0-9.]+)/.exec(location.search); return m ? parseFloat(m[1]) : 12.0; });
++    std::cout << "[pspweb] step budget " << g_budget_ms << " ms\n";
+     g_session.use_gl = true;
+     if (threaded) {
+         g_session.kernel->ge_worker().start([] { init_web_gl(true); }, "#canvas");
+@@ -414,7 +420,228 @@
+ }
+ } // namespace
+ 
++#ifdef PSPWEB_SDL
++// Interactive native window: SDL2 window + GLES3 context (owned by the GE thread), SDL audio, keyboard/gamepad.
++// Usage: pspweb_resistance_sdl <EBOOT.BIN> --disc dir --ms dir --window [--scale N] [--budget ms]
++namespace {
++SDL_Window *g_window = nullptr;
++SDL_GLContext g_glctx = nullptr;
++SDL_AudioDeviceID g_audio = 0;
++bool g_show_overlay = false;
++
++// Host-side audio diagnostics (PSPWEB_AUDIO_DIAG=1), updated by the sink on the main thread.
++struct SdlAudioStats { std::uint32_t min_q = ~0u, max_q = 0, empty = 0, drops = 0, chunks = 0, frames = 0, refills = 0, ring[64]{}; } g_astats;
++
++void sdl_audio_sink(const std::int16_t *samples, std::uint32_t frames) {
++    if (g_audio == 0) return;
++    {
++        const std::uint32_t q = SDL_GetQueuedAudioSize(g_audio);
++        g_astats.min_q = std::min(g_astats.min_q, q); g_astats.max_q = std::max(g_astats.max_q, q);
++        g_astats.empty += q == 0; ++g_astats.chunks; g_astats.frames += frames;
++        g_astats.ring[g_astats.chunks % 64u] = q / 4u * 1000u / 44100u; // ms
++    }
++    // Keep latency bounded: drop when more than ~120 ms is already queued.
++    if (SDL_GetQueuedAudioSize(g_audio) > 44100u * 4u * 120u / 1000u) { ++g_astats.drops; return; }
++    // Producer and consumer run at the same rate, so after any hitch the queue stays near empty and underruns every
++    // frame. When it falls below ~11 ms, restore ~45 ms of margin with silence (one short gap instead of a steady crackle).
++    if (const std::uint32_t q = SDL_GetQueuedAudioSize(g_audio); q < 44100u * 4u * 11u / 1000u) {
++        static const std::vector<std::int16_t> silence(44100u * 2u * 45u / 1000u, 0);
++        const std::uint32_t want = 44100u * 4u * 45u / 1000u;
++        SDL_QueueAudio(g_audio, silence.data(), want - q);
++        ++g_astats.refills;
++    }
++    SDL_QueueAudio(g_audio, samples, frames * 4u);
++}
++
++void init_sdl_gl() {
++    SDL_GL_MakeCurrent(g_window, g_glctx);
++    SDL_GL_SetSwapInterval(std::getenv("PSPWEB_NOVSYNC") != nullptr ? 0 : 1);
++    if (!enable_gl_here()) return;
++    g_session.scale.store(g_session.gl->set_render_scale(g_session.scale.load()));
++    GLint max_texture = 0, max_renderbuffer = 0;
++    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_texture); glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &max_renderbuffer);
++    std::cerr << "[renderer] " << glGetString(GL_RENDERER) << ", internal=" << 480 * g_session.gl->render_scale()
++              << "x" << 272 * g_session.gl->render_scale() << " max_tex/rb=" << max_texture << "/" << max_renderbuffer << "\n";
++}
++
++int run_interactive(const std::string &module, const std::string &disc, const std::string &ms, int scale, double budget) {
++    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) { std::cerr << SDL_GetError() << "\n"; return 1; }
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
++    g_window = SDL_CreateWindow("Resistance: Retribution (recomp)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 960, 544,
++                                SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
++    if (g_window == nullptr) { std::cerr << SDL_GetError() << "\n"; return 1; }
++    g_glctx = SDL_GL_CreateContext(g_window);
++    if (g_glctx == nullptr) { std::cerr << SDL_GetError() << "\n"; return 1; }
++    // The GE runs inline on the main thread by default: a threaded GE intermittently executes garbage lists (see EXP-M13-01).
++    // PSPWEB_GE_THREAD=1 restores the GE thread.
++    const bool ge_inline = std::getenv("PSPWEB_GE_THREAD") == nullptr;
++    if (!ge_inline) SDL_GL_MakeCurrent(g_window, nullptr); // the GE thread takes the context
++    SDL_AudioSpec want{}, have{};
++    want.freq = 44100; want.format = AUDIO_S16SYS; want.channels = 2; want.samples = 1024;
++    g_audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
++    if (g_audio != 0) SDL_PauseAudioDevice(g_audio, 0);
++    const bool audio_diag = std::getenv("PSPWEB_AUDIO_DIAG") != nullptr;
++    if (audio_diag) std::cerr << "[audio] SDL device: " << have.freq << " Hz, fmt 0x" << std::hex << have.format << std::dec << ", "
++                              << int(have.channels) << " ch, buffer " << have.samples << " frames, driver " << SDL_GetCurrentAudioDriver() << "\n";
++
++    if (!start_session(module, disc, ms, PSPWEB_GUEST_PATH, "", disc)) return 1;
++    g_session.use_gl = true;
++    g_session.scale.store(scale);
++    g_session.kernel->set_audio_sink(&sdl_audio_sink);
++    if (ge_inline) init_sdl_gl(); else g_session.kernel->ge_worker().start(&init_sdl_gl);
++    SDL_GameController *pad = nullptr;
++    for (int i = 0; i < SDL_NumJoysticks() && pad == nullptr; ++i)
++        if (SDL_IsGameController(i)) pad = SDL_GameControllerOpen(i);
++    // PSPWEB_TWINSTICK=dpad (default) | face | off
++    const char *tm = std::getenv("PSPWEB_TWINSTICK");
++    const int twin_mode = tm != nullptr && std::string(tm) == "off" ? 0 : (tm != nullptr && std::string(tm) == "face" ? 2 : 1);
++    float acc_x = 0.0f, acc_y = 0.0f;
++    const bool ge_drain = std::getenv("PSPWEB_GE_DRAIN") != nullptr;
++    const bool input_diag = std::getenv("PSPWEB_INPUT_DIAG") != nullptr;
++    const float deadzone = 0.20f;
++    std::cout << "[input] controller=" << (pad ? SDL_GameControllerName(pad) : "none")
++              << " twin=" << (twin_mode == 0 ? "off" : twin_mode == 1 ? "dpad" : "face") << " deadzone=" << deadzone << "\n";
++    std::uint32_t kb = 0; int kx = 0, ky = 0;
++    bool quit = false;
++    using clock = std::chrono::steady_clock;
++    auto next = clock::now();
++    auto stat_start = next;
++    int nsteps = 0; double step_ms = 0, max_ms = 0;
++    const auto period = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double, std::milli>(16.683));
++    while (!quit && g_session.running) {
++        SDL_Event e;
++        while (SDL_PollEvent(&e)) {
++            if (e.type == SDL_QUIT) quit = true;
++            else if (e.type == SDL_CONTROLLERDEVICEADDED && pad == nullptr) pad = SDL_GameControllerOpen(e.cdevice.which);
++            else if (e.type == SDL_CONTROLLERDEVICEREMOVED && pad != nullptr &&
++                     e.cdevice.which == SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad))) { SDL_GameControllerClose(pad); pad = nullptr; }
++            else if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
++                const bool down = e.type == SDL_KEYDOWN;
++                std::uint32_t bit = 0;
++                switch (e.key.keysym.scancode) {
++                    case SDL_SCANCODE_UP: bit = 0x10; break; case SDL_SCANCODE_RIGHT: bit = 0x20; break;
++                    case SDL_SCANCODE_DOWN: bit = 0x40; break; case SDL_SCANCODE_LEFT: bit = 0x80; break;
++                    case SDL_SCANCODE_Z: bit = 0x4000; break; case SDL_SCANCODE_X: bit = 0x2000; break;
++                    case SDL_SCANCODE_A: bit = 0x8000; break; case SDL_SCANCODE_S: bit = 0x1000; break;
++                    case SDL_SCANCODE_Q: bit = 0x100; break; case SDL_SCANCODE_W: bit = 0x200; break;
++                    case SDL_SCANCODE_RETURN: bit = 0x8; break; case SDL_SCANCODE_LSHIFT: case SDL_SCANCODE_RSHIFT: bit = 0x1; break;
++                    case SDL_SCANCODE_ESCAPE: if (down) quit = true; break;
++                    case SDL_SCANCODE_F5: if (down && !e.key.repeat) g_show_overlay = !g_show_overlay; break;
++                    case SDL_SCANCODE_F1: case SDL_SCANCODE_F2: case SDL_SCANCODE_F3: case SDL_SCANCODE_F4:
++                        if (down) {
++                            const int want_scale = static_cast<int>(e.key.keysym.scancode - SDL_SCANCODE_F1) + 1;
++                            g_session.kernel->ge_worker().post([want_scale] {
++                                auto *gl = g_session.gl.get();
++                                if (gl != nullptr) g_session.scale.store(gl->set_render_scale(want_scale));
++                            });
++                        }
++                        break;
++                    case SDL_SCANCODE_J: kx = down ? -1 : (kx < 0 ? 0 : kx); break;
++                    case SDL_SCANCODE_L: kx = down ? 1 : (kx > 0 ? 0 : kx); break;
++                    case SDL_SCANCODE_I: ky = down ? -1 : (ky < 0 ? 0 : ky); break;
++                    case SDL_SCANCODE_K: ky = down ? 1 : (ky > 0 ? 0 : ky); break;
++                    default: break;
++                }
++                if (down) kb |= bit; else kb &= ~bit;
++            }
++        }
++        std::uint32_t buttons = kb;
++        int lx = 128 + kx * 127, ly = 128 + ky * 127;
++        if (pad != nullptr) {
++            auto b = [&](SDL_GameControllerButton x) { return SDL_GameControllerGetButton(pad, x) != 0; };
++            auto raw_axis = [&](SDL_GameControllerAxis a) { const int v = SDL_GameControllerGetAxis(pad, a); return v < 0 ? v / 32768.0f : v / 32767.0f; };
++            auto axis = [&](SDL_GameControllerAxis a) { const float n = raw_axis(a); return std::abs(n) < 0.15f ? 0.0f : n; };
++            if (b(SDL_CONTROLLER_BUTTON_A)) buttons |= 0x4000;
++            if (b(SDL_CONTROLLER_BUTTON_B)) buttons |= 0x2000;
++            if (b(SDL_CONTROLLER_BUTTON_X)) buttons |= 0x8000;
++            if (b(SDL_CONTROLLER_BUTTON_Y)) buttons |= 0x1000;
++            if (b(SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) buttons |= 0x100;
++            if (b(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) buttons |= 0x200;
++            if (b(SDL_CONTROLLER_BUTTON_BACK)) buttons |= 0x1;
++            if (b(SDL_CONTROLLER_BUTTON_START)) buttons |= 0x8;
++            if (b(SDL_CONTROLLER_BUTTON_DPAD_UP)) buttons |= 0x10;
++            if (b(SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) buttons |= 0x20;
++            if (b(SDL_CONTROLLER_BUTTON_DPAD_DOWN)) buttons |= 0x40;
++            if (b(SDL_CONTROLLER_BUTTON_DPAD_LEFT)) buttons |= 0x80;
++            const float x = axis(SDL_CONTROLLER_AXIS_LEFTX), y = axis(SDL_CONTROLLER_AXIS_LEFTY);
++            if (x != 0.0f || y != 0.0f) { lx = 128 + static_cast<int>(x * 127); ly = 128 + static_cast<int>(y * 127); }
++            // Twin-stick (same duty-cycle semantics as the web shell, EXP-M10-01): the right stick pulses the
++            // D-pad (default) or face buttons, with pulse density proportional to deflection past the 0.2 deadzone.
++            const int mapped_rx = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
++            const int mapped_ry = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY);
++            const float rx = mapped_rx < 0 ? mapped_rx / 32768.0f : mapped_rx / 32767.0f;
++            const float ry = mapped_ry < 0 ? mapped_ry / 32768.0f : mapped_ry / 32767.0f;
+            const float mag = std::hypot(rx, ry);
++            const float norm = mag > deadzone ? std::min(1.0f, (mag - deadzone) / (1.0f - deadzone)) : 0.0f;
++            if (twin_mode != 0 && norm > 0.0f) {
++                const float dx = rx / mag * norm, dy = ry / mag * norm;
++                if (acc_x * dx < 0.0f) acc_x = 0.0f;
++                if (acc_y * dy < 0.0f) acc_y = 0.0f;
++                acc_x += dx; acc_y += dy;
++                if (std::abs(acc_x) >= 0.5f) { const bool r = acc_x > 0; acc_x -= r ? 0.5f : -0.5f; buttons |= twin_mode == 1 ? (r ? 0x20 : 0x80) : (r ? 0x2000 : 0x8000); }
++                if (std::abs(acc_y) >= 0.5f) { const bool d = acc_y > 0; acc_y -= d ? 0.5f : -0.5f; buttons |= twin_mode == 1 ? (d ? 0x40 : 0x10) : (d ? 0x4000 : 0x1000); }
++            } else { acc_x = acc_y = 0.0f; }
++            if (input_diag && nsteps % 30 == 0)
++                std::cerr << "[input] mapped=" << mapped_rx << "," << mapped_ry << " raw=" << mapped_rx << "," << mapped_ry
++                          << " norm=" << rx << "," << ry << " generated=0x" << std::hex
++                          << (buttons & (twin_mode == 1 ? 0xF0u : 0xF000u)) << " final=0x" << buttons << std::dec << "\n";
++        }
++        g_session.kernel->set_pad(buttons, static_cast<std::uint8_t>(std::clamp(lx, 0, 255)), static_cast<std::uint8_t>(std::clamp(ly, 0, 255)));
++        if (ge_drain) g_session.kernel->ge_worker().call([] {}); // experiment: GE may not lag behind the guest by more than a step
++        const auto t0 = clock::now();
++        step(budget);
++        const double this_ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
++        step_ms += this_ms; max_ms = std::max(max_ms, this_ms);
++        if (audio_diag && nsteps % 60 == 59) {
++            const double ms = 1000.0 / (44100.0 * 4.0);
++            std::cerr << "[audio-host] 1s: " << g_astats.chunks << " chunks, " << g_astats.frames << " frames in, queue before submit min "
++                      << g_astats.min_q * ms << " ms max " << g_astats.max_q * ms << " ms, EMPTY " << g_astats.empty << ", dropped " << g_astats.drops << ", margin refills " << g_astats.refills << "\n";
++            if (g_astats.empty > 5) { std::cerr << "[audio-host]   queue ms per chunk:"; for (unsigned i = 1; i <= 60; ++i) std::cerr << " " << g_astats.ring[(g_astats.chunks + i) % 64u]; std::cerr << "\n"; }
++            g_astats = SdlAudioStats{};
++        }
++        if (++nsteps == 300) {
++            const double wall = std::chrono::duration<double>(clock::now() - stat_start).count();
++            std::cerr << "[pacing] " << nsteps / wall << " steps/s (target 59.94), mean step " << step_ms / nsteps
++                      << " ms (max " << max_ms << "), scale " << g_session.scale.load() << ", pad " << (pad != nullptr ? "yes" : "no")
++                      << ", buttons 0x" << std::hex << buttons << std::dec << "\n";
++            nsteps = 0; step_ms = 0; max_ms = 0; stat_start = clock::now();
++        }
++        if (g_session.gl_ready.load()) {
++            const auto &d = g_session.kernel->display();
++            auto &worker = g_session.kernel->ge_worker();
++            worker.post([&worker, fb = d.framebuffer, stride = d.stride, format = d.format] {
++                auto *gl = g_session.gl.get();
++                if (gl == nullptr) return;
++                int w = 0, h = 0;
++                SDL_GL_GetDrawableSize(g_window, &w, &h);
++                const float aspect = 480.0f / 272.0f;
++                int pw = w, ph = static_cast<int>(w / aspect);
++                if (ph > h) { ph = h; pw = static_cast<int>(h * aspect); }
++                gl->present(fb, stride, format, 0, pw, ph);
++                SDL_GL_SwapWindow(g_window);
++                worker.mark_presented();
++            });
++        }
++        next += period;
++        const auto now = clock::now();
++        if (next > now) std::this_thread::sleep_until(next); else if (now - next > period * 4) next = now;
++    }
++    // Tear down on the GE thread first (it owns the GL context), then join it, then close SDL.
++    const std::string reason = g_session.kernel->halt_reason();
++    g_session.kernel->ge_worker().call([] { g_session.gl.reset(); SDL_GL_MakeCurrent(g_window, nullptr); }); // inline: runs here
++    g_session.kernel.reset();
++    if (g_audio != 0) SDL_CloseAudioDevice(g_audio);
++    SDL_GL_DeleteContext(g_glctx);
++    SDL_DestroyWindow(g_window);
++    SDL_Quit();
++    std::cout << "[pspweb] interactive session ended: " << reason << "\n";
++    return 0;
++}
++} // namespace
++#endif
++
+ int main(int argc, char **argv) {
+     if (argc < 2) {
+         std::cerr << "usage: " << argv[0] << " <module.prx|EBOOT.ELF> [--disc dir] [--ms dir] [--frames n]"
+@@ -452,6 +680,18 @@
+                               std::stoi(spec.substr(a + 1u, comma - a - 1u)), std::stoi(spec.substr(comma + 1u, b - comma - 1u))});
+         }
+     }
++#ifdef PSPWEB_SDL
++    for (int i = 2; i < argc; ++i)
++        if (std::string(argv[i]) == "--window") {
++            double budget = 25.0;
++            int sc = 1;
++            for (int j = 2; j + 1 < argc; ++j) {
++                if (std::string(argv[j]) == "--budget") budget = std::stod(argv[j + 1]);
++                if (std::string(argv[j]) == "--scale") sc = std::stoi(argv[j + 1]);
++            }
++            return run_interactive(argv[1], disc, memstick, sc, budget);
++        }
++#endif
+     try {
+         if (!start_session(argv[1], disc, memstick, PSPWEB_GUEST_PATH, manifest, disc)) return 1;
+         if (!wav.empty()) g_session.kernel->set_audio_sink(&wav_sink);
+--- a/profile/host/kernel.cpp
++++ b/profile/host/kernel.cpp
+@@ -1,4 +1,7 @@
++#include <map>
++#include <algorithm>
+ #include "kernel.hpp"
++#include <cstdio>
+ 
+ #ifdef __EMSCRIPTEN__
+ #include <emscripten.h>
+@@ -34,7 +37,7 @@
+ #endif
+ 
+ constexpr std::uint64_t kFrameUs = 16683u; // 59.94 Hz
+-constexpr std::uint32_t kHeartbeatInterval = 1024u;
++constexpr std::uint32_t kHeartbeatInterval = 64u; // dispatches; short enough that a due timed wait preempts a spinning thread within ~1 ms
+ 
+ constexpr std::uint32_t kErrorNoMemory = 0x80020190u;
+ constexpr std::uint32_t kErrorUnknownUid = 0x800200CBu;
+@@ -61,13 +64,14 @@
+ constexpr std::uint32_t kEventWaitClearAll = 0x10u;
+ constexpr std::uint32_t kEventWaitClear = 0x20u;
+ 
++std::map<std::string, std::uint64_t> g_hle_counts, g_run_us, g_run_slices; // PSPWEB_HLE_COUNT=1: HLE calls per (thread, function), dumped every 3000 frames
+ Kernel *g_kernel = nullptr;
+ psprecomp::Runtime *g_runtime = nullptr;
+ Clock::time_point g_slice_deadline{};
+ 
+ void slice_heartbeat(std::uint64_t, std::uint32_t) {
+     if (Clock::now() >= g_slice_deadline) g_runtime->stop("slice");
+-    else if (g_kernel->interrupt_pending()) g_runtime->stop("interrupt");
++    else if (g_kernel->interrupt_pending() || g_kernel->timer_due()) g_runtime->stop("interrupt");
+ }
+ 
+ void thread_return_trampoline(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+@@ -130,6 +134,7 @@
+     g_kernel = this;
+     g_runtime = &runtime;
+     frame_real_start_ns_ = real_now_ns();
++    ge_inline_base_ = ge_worker_->inline_ns();
+     reserve(kUserPartitionStart, 0x4000u, "loader");
+     ge_->set_signal_sink([this](std::int32_t callback, bool finish, std::uint32_t value) {
+         const std::lock_guard<std::mutex> lock(ge_events_mutex_);
+@@ -144,7 +149,8 @@
+ }
+ 
+ std::uint64_t Kernel::now_us() const {
+-    const std::int64_t elapsed_ns = real_now_ns() - frame_real_start_ns_;
++    // A GE that runs inline on this thread works in parallel with the CPU on hardware, so its time is not guest time.
++    const std::int64_t elapsed_ns = real_now_ns() - frame_real_start_ns_ - (ge_worker_->inline_ns() - ge_inline_base_);
+     const std::uint64_t elapsed_us = elapsed_ns > 0 ? static_cast<std::uint64_t>(elapsed_ns / 1000) : 0u;
+     const std::uint64_t now = frame_start_guest_us_ + elapsed_us + warp_us_;
+     return std::min(now, frame_start_guest_us_ + kFrameUs - 1u);
+@@ -194,7 +200,13 @@
+ void Kernel::hle(const char *library, std::uint32_t nid, const char *name,
+                  void (Kernel::*handler)(Ctx &)) {
+     static const bool trace = std::getenv("PSPWEB_TRACE_HLE") != nullptr;
+-    if (trace) {
++    static const bool count = std::getenv("PSPWEB_HLE_COUNT") != nullptr;
++    if (count) {
++        rt_.register_hle(library, nid, [this, handler, name](psprecomp::Runtime &, Ctx &ctx) {
++            if (const Thread *t = current()) ++g_hle_counts[t->name + " " + name];
++            (this->*handler)(ctx);
++        });
++    } else if (trace) {
+         rt_.register_hle(library, nid, [this, handler, name](psprecomp::Runtime &, Ctx &ctx) {
+             const std::int32_t caller = current_uid_;
+             std::cerr << "[hle] " << caller << " " << name << "(" << hex(ctx.gpr[4]) << ", " << hex(ctx.gpr[5]) << ", "
+@@ -665,6 +677,17 @@
+     if (halted_) return false;
+     poll_io();
+     ++display_.vcount;
++    if (audio_diag_ && display_.vcount % 3000u == 0u) dump_threads();
++    if (!g_hle_counts.empty() && display_.vcount % 600u == 0u) {
++        std::cerr << "[hle-count] calls in the last 600 frames (top 14)\n";
++        std::vector<std::pair<std::uint64_t, std::string>> v;
++        for (auto &[k, n] : g_hle_counts) v.emplace_back(n, k);
++        std::sort(v.rbegin(), v.rend());
++        for (std::size_t i = 0; i < v.size() && i < 14; ++i) std::cerr << "[hle-count]   " << v[i].first << " " << v[i].second << "\n";
++        g_hle_counts.clear();
++        for (auto &[k, us] : g_run_us) std::cerr << "[hle-count] run " << k << ": " << us / 600 << " us/frame in " << g_run_slices[k] / 600.0 << " slices/frame\n";
++        g_run_us.clear(); g_run_slices.clear();
++    }
+     ge_worker_->post([ge = ge_.get()] { ge->next_frame(); });
+     frame_start_guest_us_ = static_cast<std::uint64_t>(display_.vcount) * kFrameUs;
+     frame_real_start_ns_ = real_now_ns();
+@@ -716,11 +739,23 @@
+         }
+ 
+         g_slice_deadline = deadline;
++        timer_due_us_ = earliest_timed_wake();
++        const auto run_t0 = Clock::now();
++        const std::string run_name = !g_hle_counts.empty() && current() != nullptr ? current()->name : std::string();
++        struct RunTimer { const std::string &n; Clock::time_point t0; ~RunTimer() { if (!n.empty()) { g_run_us[n] += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count(); ++g_run_slices[n]; } } } run_timer{run_name, run_t0};
+         try {
+             rt_.run(rt_.cpu().pc, std::numeric_limits<std::uint64_t>::max());
+         } catch (const std::exception &e) {
+             halted_ = true;
+             halt_reason_ = e.what();
++            {   // Diagnostics: where the guest was when memory validation failed (validation itself is untouched).
++                const auto &c = rt_.cpu();
++                std::fprintf(stderr, "[guest-fault] %s | dispatch_pc=0x%08X thread=%s vcount=%llu\n  ra=0x%08X sp=0x%08X gp=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X a3=0x%08X\n  t0=0x%08X t1=0x%08X t2=0x%08X s0=0x%08X s1=0x%08X s2=0x%08X s3=0x%08X\n",
++                             e.what(), psprecomp::runtime_dispatch_pc(), psprecomp::runtime_thread_name(),
++                             static_cast<unsigned long long>(display_.vcount), c.gpr[31], c.gpr[29], c.gpr[28], c.gpr[2], c.gpr[3],
++                             c.gpr[4], c.gpr[5], c.gpr[6], c.gpr[7], c.gpr[8], c.gpr[9], c.gpr[10], c.gpr[16], c.gpr[17], c.gpr[18], c.gpr[19]);
++                dump_threads();
++            }
+             break;
+         }
+         const std::string &reason = rt_.stop_reason();
+--- a/profile/host/kernel.hpp
++++ b/profile/host/kernel.hpp
+@@ -251,6 +251,8 @@
+     using AudioSink = void (*)(const std::int16_t *samples, std::uint32_t frames);
+     void set_audio_sink(AudioSink sink) { audio_sink_ = sink; }
+     void savedata_choose(int index);
++    // A timed wait (sleep, audio buffer end, alarm) has expired while the guest was running: preempt like a timer interrupt.
++    [[nodiscard]] bool timer_due() const noexcept { return timer_due_us_ != 0u && now_us() >= timer_due_us_; }
+     [[nodiscard]] bool interrupt_pending() const noexcept { return ge_event_pending_.load(std::memory_order_relaxed); }
+ 
+ private:
+@@ -548,6 +550,14 @@
+     std::array<AudioChannel, 8> audio_channels_{};
+     AudioChannel audio_output2_{};
+     AudioSink audio_sink_{};
++    std::uint64_t timer_due_us_{};
++    std::int64_t ge_inline_base_{};   // GeWorker::inline_ns() at the start of the frame
++    // Optional diagnostics (PSPWEB_AUDIO_DIAG=1): one line per second of guest audio on stderr.
++    struct AudioStats {
++        std::uint64_t submits{}, blocking{}, busy{}, frames_in{}, idle_gaps{}, gap_frames{}, max_gap{}, drained{}, last_report{};
++        struct Ch { std::uint64_t submits{}, frames{}, gap{}, len{}, fmt{}; std::string who; std::int32_t prio{}; } ch[9]{};
++    } astats_;
++    bool audio_diag_{std::getenv("PSPWEB_AUDIO_DIAG") != nullptr};
+     UtilityDialog msg_dialog_{};
+     std::uint32_t pad_buttons_{};
+     std::uint32_t latch_make_{}, latch_break_{}; // buttons pressed / released since the last sceCtrlReadLatch
+--- a/profile/host/devices.cpp
++++ b/profile/host/devices.cpp
+@@ -192,6 +192,20 @@
+     const std::uint64_t now = now_us();
+     const std::uint64_t now_sample = now * kAudioRate / 1000000u;
+     const std::uint64_t start = std::max(now_sample, channel.next_sample);
++    if (audio_diag_) {
++        ++astats_.submits; astats_.blocking += blocking;
++        {
++            const std::size_t ci = &channel == &audio_output2_ ? 8u : static_cast<std::size_t>(&channel - audio_channels_.data());
++            auto &pc = astats_.ch[ci];
++            ++pc.submits; pc.frames += frames; pc.len = frames; pc.fmt = channel.format; if (const Thread *me = current()) { pc.who = me->name; pc.prio = me->priority; }
++            if (channel.next_sample != 0u && now_sample > channel.next_sample) pc.gap += now_sample - channel.next_sample;
++        }
++        if (channel.next_sample != 0u && now_sample > channel.next_sample) { // channel ran dry before this submit
++            const std::uint64_t gap = now_sample - channel.next_sample;
++            ++astats_.idle_gaps; astats_.gap_frames += gap; astats_.max_gap = std::max(astats_.max_gap, gap);
++        }
++        if (!blocking && start > now_sample) ++astats_.busy; else astats_.frames_in += frames;
++    }
+     if (!blocking && start > now_sample) {
+         finish(ctx, kErrorAudioChannelBusy); // the previous buffer has not started playing yet
+         return;
+@@ -216,7 +230,10 @@
+         }
+     }
+     // Blocking output returns once the previous buffer has finished playing.
+-    const std::uint64_t start_us = start * 1000000u / kAudioRate;
++    // The hardware keeps one buffer queued behind the one playing, so a blocking call returns once the
++    // previous buffer has *started* (one buffer of slack), not once it has finished.
++    const std::uint64_t slack = std::getenv("PSPWEB_AUDIO_NOSLACK") != nullptr ? 0u : frames;
++    const std::uint64_t start_us = (start > slack ? start - slack : 0u) * 1000000u / kAudioRate;
+     Thread *self = current();
+     if (start_us <= now || self == nullptr) {
+         finish(ctx, frames);
+@@ -256,6 +273,19 @@
+         mix_ring_[slot + 1u] = 0;
+     }
+     mix_read_ = until;
++    if (audio_diag_) {
++        astats_.drained += frames;
++        if (astats_.drained - astats_.last_report >= kAudioRate) {
++            std::cerr << "[audio] guest 1s: submits " << astats_.submits << " (blocking " << astats_.blocking << ", busy-rejected "
++                      << astats_.busy << "), frames accepted " << astats_.frames_in << ", idle gaps " << astats_.idle_gaps
++                      << " totalling " << astats_.gap_frames * 1000u / kAudioRate << " ms (max " << astats_.max_gap * 1000u / kAudioRate
++                      << " ms)\n";
++            for (std::size_t i = 0; i < 9; ++i) if (astats_.ch[i].submits)
++                std::cerr << "[audio]   ch" << i << ": " << astats_.ch[i].submits << " submits x " << astats_.ch[i].len << " frames (fmt 0x"
++                          << std::hex << astats_.ch[i].fmt << std::dec << ") from " << astats_.ch[i].who << " prio " << astats_.ch[i].prio << ", dry " << astats_.ch[i].gap * 1000u / kAudioRate << " ms\n";
++            astats_ = AudioStats{.drained = astats_.drained, .last_report = astats_.drained};
++        }
++    }
+     if (audio_sink_ != nullptr) audio_sink_(mix_out_.data(), frames);
+ }
+ 
+--- a/profile/host/ge.cpp
++++ b/profile/host/ge.cpp
+@@ -17,6 +17,9 @@
+ #include <set>
+ #include <string>
+ #include <sstream>
++#include <exception>
++#include <cstdio>
++#include "psprecomp/runtime.hpp"
+ 
+ namespace pspweb {
+ namespace {
+@@ -192,6 +195,36 @@
+     return ((((regs_[kBase] & 0x000F0000u) << 8u) | data) + offset_) & 0x0FFFFFFFu;
+ }
+ 
++namespace {
++struct Flow { std::uint32_t at, op, target; };
++thread_local Flow g_flow[16];
++thread_local unsigned g_flow_n = 0;
++} // namespace
++
++namespace {
++// PSPWEB_GE_DIAG: window of guest RAM copied when a list is enqueued; every command the GE later fetches is compared with it.
++constexpr std::uint32_t kSnapBytes = 0x300000u, kSnapBefore = 0x100000u;
++struct Snap { std::uint32_t id{}, base{}; std::vector<std::uint8_t> bytes; } g_snaps[4];
++thread_local const Snap *g_active_snap = nullptr;
++thread_local unsigned g_active_reports = 0;
++} // namespace
++
++void Ge::diag_snapshot(std::uint32_t id, std::uint32_t list) {
++    Snap &s = g_snaps[id & 3u];
++    s.id = 0u;
++    const std::uint32_t base = ((list & 0x0FFFFFFFu) > kSnapBefore ? (list & 0x0FFFFFFFu) - kSnapBefore : 0x08000000u) & ~0xFFFu;
++    const std::uint8_t *p = memory_.raw_pointer(base, kSnapBytes);
++    if (p == nullptr) return;
++    s.bytes.assign(p, p + kSnapBytes);
++    s.base = base;
++    s.id = id;
++}
++
++void Ge::diag_check(std::uint32_t id, std::uint32_t) {
++    g_active_snap = g_snaps[id & 3u].id == id ? &g_snaps[id & 3u] : nullptr;
++    g_active_reports = 0;
++}
++
+ bool Ge::run_list(std::uint32_t start, std::uint32_t stall) {
+     const double started = g_list_timing ? now_ms() : 0.0;
+     struct Timer {
+@@ -201,6 +234,15 @@
+             if (g_list_timing) stats.nanoseconds += static_cast<std::uint64_t>((now_ms() - start) * 1e6);
+         }
+     } timer{stats_, started};
++    // Diagnostics only: on a memory fault, report where the GE was and what the guest was doing. The exception still propagates.
++    struct FaultReport {
++        Ge &ge; std::uint32_t start, stall; int uncaught = std::uncaught_exceptions();
++        ~FaultReport() {
++            if (std::uncaught_exceptions() > uncaught)
++                std::fprintf(stderr, "[ge-fault] list=0x%08X stall=0x%08X ge_pc=0x%08X | guest dispatch_pc=0x%08X thread=%s (racy sample)\n",
++                             start, stall, ge.pc_, psprecomp::runtime_dispatch_pc(), psprecomp::runtime_thread_name());
++        }
++    } fault_report{*this, start, stall};
+     ++stats_.lists;
+     pc_ = start & 0x0FFFFFFFu;
+     stall &= 0x0FFFFFFFu;
+@@ -217,7 +259,22 @@
+         }
+         std::uint32_t op;
+         if (page != nullptr) std::memcpy(&op, page + (pc_ - page_start), 4u);
+-        else op = memory_.load32(pc_);
++        else {
++            try { op = memory_.load32(pc_); } catch (const std::exception &e) {
++                std::fprintf(stderr, "[ge-fault] command fetch %s\n  list=0x%08X stall=0x%08X pc=0x%08X prev=0x%08X base=0x%08X offset=0x%08X\n  control flow (oldest first):",
++                             e.what(), start, stall, pc_, previous, regs_[kBase], offset_);
++                for (unsigned i = 0; i < 16u; ++i) { const Flow &f = g_flow[(g_flow_n + i) & 15u]; if (f.op != 0u) std::fprintf(stderr, " [%08X: %08X->%08X]", f.at, f.op, f.target); }
++                std::fprintf(stderr, "\n  guest now: dispatch_pc=0x%08X thread=%s (racy sample)\n", psprecomp::runtime_dispatch_pc(), psprecomp::runtime_thread_name());
++                throw;
++            }
++        }
++        if (g_active_snap != nullptr && pc_ - g_active_snap->base < kSnapBytes - 4u) {
++            std::uint32_t was;
++            std::memcpy(&was, g_active_snap->bytes.data() + (pc_ - g_active_snap->base), 4u);
++            if (was != op && g_active_reports++ < 3u)
++                std::fprintf(stderr, "[ge-diag] command at 0x%08X changed after enqueue (list 0x%08X): 0x%08X -> 0x%08X; guest at 0x%08X %s\n",
++                             pc_, start, was, op, psprecomp::runtime_dispatch_pc(), psprecomp::runtime_thread_name());
++        }
+         pc_ += 4u;
+         if ((op >> 24u) == kEnd) {
+             if ((previous >> 24u) == kSignal) {
+@@ -237,7 +294,23 @@
+             }
+             return true;
+         }
+-        execute(op);
++        try {
++            execute(op);
++        } catch (const std::exception &e) {
++            // Diagnostics only: the fault still propagates; this records what the command stream looked like.
++            std::fprintf(stderr, "[ge-fault] %s\n  list=0x%08X stall=0x%08X pc=0x%08X op=0x%08X prev=0x%08X vaddr=0x%08X iaddr=0x%08X base=0x%08X offset=0x%08X vtype=0x%06X\n  last ops:",
++                         e.what(), start, stall, pc_, op, previous, vertex_address_, index_address_, regs_[kBase], offset_, regs_[kVertexType]);
++            for (std::uint32_t back = 1; back <= 10u; ++back) {
++                const std::uint32_t at = pc_ - 4u - back * 4u;
++                const std::uint8_t *p = memory_.raw_pointer(at & ~3u, 4u);
++                std::uint32_t w = 0; if (p != nullptr) std::memcpy(&w, p, 4u);
++                std::fprintf(stderr, " %08X", w);
++            }
++            std::fprintf(stderr, "\n  control flow (oldest first):");
++            for (unsigned i = 0; i < 16u; ++i) { const Flow &f = g_flow[(g_flow_n + i) & 15u]; if (f.op != 0u) std::fprintf(stderr, " [%08X: %08X->%08X]", f.at, f.op, f.target); }
++            std::fprintf(stderr, "\n  guest now: dispatch_pc=0x%08X thread=%s (racy sample)\n", psprecomp::runtime_dispatch_pc(), psprecomp::runtime_thread_name());
++            throw;
++        }
+         previous = op;
+     }
+     return true;
+@@ -245,6 +318,8 @@
+ 
+ void Ge::execute(std::uint32_t op) {
+     const std::uint32_t cmd = op >> 24u;
++    if (cmd == kJump || cmd == kCall || cmd == kRet || cmd == kBase || cmd == kOrigin || cmd == kOffsetAddr)
++        g_flow[g_flow_n++ & 15u] = {pc_ - 4u, op, cmd == kJump || cmd == kCall ? relative_address((op & 0xFFFFFCu)) : 0u};
+     const std::uint32_t data = op & 0x00FFFFFFu;
+     switch (cmd) {
+     case kNop: return;
+@@ -1561,6 +1636,11 @@
+             gl->after_transfer(rect);
+         }
+     } after{gl_, dst_rect};
++    {
++        static const bool diag = std::getenv("PSPWEB_GE_DIAG") != nullptr;
++        if (diag && (dst_first & 0x0F000000u) != 0x04000000u)
++            std::fprintf(stderr, "[ge-diag] TRXKICK into RAM: dst=0x%08X..+0x%X src=0x%08X %ux%u bpp=%u dst_stride=%u\n", dst_first, dst_span, src_first, width, height, bpp, dst_stride);
++    }
+     for (std::uint32_t row = 0; row < height; ++row) {
+         const std::uint32_t from = src + ((sy + row) * src_stride + sx) * bpp;
+         const std::uint32_t to = dst + ((dy + row) * dst_stride + dx) * bpp;
+--- a/profile/host/ge.hpp
++++ b/profile/host/ge.hpp
+@@ -25,6 +25,9 @@
+     // Executes a display list from `start` until END or the stall address.
+     // Returns true when the list reached its end.
+     bool run_list(std::uint32_t start, std::uint32_t stall);
++    // PSPWEB_GE_DIAG: snapshot the memory around a list at enqueue, compare when the GE starts it.
++    void diag_snapshot(std::uint32_t id, std::uint32_t list);
++    void diag_check(std::uint32_t id, std::uint32_t list);
+     void set_signal_sink(std::function<void(std::int32_t, bool, std::uint32_t)> sink) { signal_sink_ = std::move(sink); }
+     void set_list_callback(std::int32_t callback) { list_callback_ = callback; }
+ 
+--- a/profile/host/ge_worker.cpp
++++ b/profile/host/ge_worker.cpp
+@@ -1,4 +1,6 @@
+ #include "ge_worker.hpp"
++#include <cstdio>
++#include <cstdlib>
+ 
+ #include "ge.hpp"
+ 
+@@ -112,8 +114,19 @@
+ 
+ std::uint32_t GeWorker::enqueue(std::uint32_t list, std::uint32_t stall, std::int32_t callback) {
+     const std::uint32_t id = ++queued_;
++    {
++        static const bool diag = std::getenv("PSPWEB_GE_DIAG") != nullptr;
++        static unsigned overlap = 0, total = 0;
++        if (diag) {
++            ++total;
++            if (completed_.load() + 1u < id) ++overlap; // an earlier list is still queued or running
++            ge_.diag_snapshot(id, list);
++            if (total % 600u == 0u) { std::fprintf(stderr, "[ge-diag] %u of the last 600 enqueues found an earlier list still pending (queued %u, completed %u)\n", overlap, id, completed_.load()); overlap = 0; }
++        }
++    }
+     post([this, id, list, stall, callback] {
+         ge_.set_list_callback(callback);
++        if (std::getenv("PSPWEB_GE_DIAG") != nullptr) ge_.diag_check(id, list);
+         if (ge_.run_list(list, stall)) {
+             stalled_pc_ = 0u;
+             completed_.store(id);
+--- a/profile/host/ge_worker.hpp
++++ b/profile/host/ge_worker.hpp
+@@ -50,6 +50,8 @@
+ 
+     // Total milliseconds the GE has spent working (callers keep their own baseline).
+     [[nodiscard]] double busy_ms() const noexcept;
++    // Nanoseconds the GE has run inline on the calling thread (0 when it has a thread of its own).
++    [[nodiscard]] std::int64_t inline_ns() const noexcept { return threaded_ ? 0 : static_cast<std::int64_t>(busy_ns_.load()); }
+ 
+ private:
+     void run_inline(std::function<void()> &work);
+--- a/profile/CMakeLists.txt
++++ b/profile/CMakeLists.txt
+@@ -49,6 +49,12 @@
+ if(NOT EMSCRIPTEN)
+     find_package(Threads REQUIRED)
+     target_link_libraries(pspweb PRIVATE EGL GLESv2 Threads::Threads)
++    option(PSPWEB_SDL "Interactive native build: SDL2 window, audio and gamepad (--window)" OFF)
++    if(PSPWEB_SDL)
++        find_package(SDL2 REQUIRED)
++        target_link_libraries(pspweb PRIVATE SDL2::SDL2)
++        target_compile_definitions(pspweb PRIVATE PSPWEB_SDL)
++    endif()
+ endif()
+ 
+ if(EMSCRIPTEN)
+--- a/scripts/build_native.sh
++++ b/scripts/build_native.sh
+@@ -4,6 +4,6 @@
+ source "$(dirname "$0")/common.sh"
+ game="$1"; guest="${2:-ms0:/PSP/GAME/PSPWEB/EBOOT.PBP}"
+ cmake -S "$FRAMEWORK" -B "$BUILD/native-$game" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+-  -DPSPRECOMP_PROFILE=web -DPSPWEB_GAME="$game" -DPSPWEB_GUEST_PATH="$guest" -DPSPRECOMP_BUILD_TESTS=OFF -DPSPRECOMP_GENERATED_OPT_LEVEL="${GEN_OPT:-2}"
++  -DPSPRECOMP_PROFILE=web -DPSPWEB_GAME="$game" -DPSPWEB_GUEST_PATH="$guest" -DPSPWEB_SDL="${SDL:-OFF}" -DPSPRECOMP_BUILD_TESTS=OFF -DPSPRECOMP_GENERATED_OPT_LEVEL="${GEN_OPT:-2}"
+ cmake --build "$BUILD/native-$game" --target pspweb -j "${JOBS:-8}"
+ echo "built $BUILD/native-$game/profiles/web/pspweb_$game"

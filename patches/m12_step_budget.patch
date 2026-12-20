@@ -1,0 +1,37 @@
+--- a/profile/host/main.cpp	2026-10-28 17:36:41.191403709 -0600
++++ profile/host/main.cpp	2026-12-17 12:41:52.407621140 -0600
+@@ -181,6 +181,7 @@
+ 
+ namespace {
+ double g_last_frame_ms = 0.0;
++double g_budget_ms = 12.0; // per-step guest time limit (?budget=N in the page URL)
+ 
+ // ?profile in the page URL sets PSPWEB_FRAME_PROFILE: a breakdown of each
+ // game frame is shown in the status bar every 60 frames.
+@@ -227,7 +228,7 @@
+     int frames = 0;
+     while (now - g_last_frame_ms >= 16.683 && frames < 2) {
+         g_last_frame_ms += 16.683;
+-        step(12.0);
++        step(g_budget_ms);
+         ++frames;
+     }
+     g_web_profile.steps += frames;
+@@ -245,7 +246,7 @@
+         if (worker.threaded()) cost = std::max(cost, ge_busy - ge_busy_last);
+         ge_busy_last = ge_busy;
+         ge_wait_last = ge_wait;
+-        EM_ASM({ if (Module.pspFrame) Module.pspFrame($0, $1); }, cost, frames);
++        EM_ASM({ if (Module.pspFrame) Module.pspFrame($0, $1, $2, $3); }, cost, frames, emscripten_get_now() - now, worker.busy_ms());
+     } else {
+         EM_ASM({ if (Module.pspPresent) Module.pspPresent(HEAPU8.subarray($0, $0 + $1 * $2 * 4), $1, $2); },
+                s.rgba.data(), kWidth, kHeight);
+@@ -323,6 +324,8 @@
+             return 0;
+         }
+     }) != 0;
++    g_budget_ms = EM_ASM_DOUBLE({ var m = /[?&]budget=([0-9.]+)/.exec(location.search); return m ? parseFloat(m[1]) : 12.0; });
++    std::cout << "[pspweb] step budget " << g_budget_ms << " ms\n";
+     g_session.use_gl = true;
+     if (threaded) {
+         g_session.kernel->ge_worker().start([] { init_web_gl(true); }, "#canvas");
